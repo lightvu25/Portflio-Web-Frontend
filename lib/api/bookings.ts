@@ -6,7 +6,7 @@
  * Blocked slots (admin): GET/POST /api/admin/blocked-slots, DELETE /{id}
  */
 
-import { apiFetch } from "./client";
+import { ApiError, apiFetch } from "./client";
 import type { Booking, BookingRequest, BookingStatusResponse, Slot } from "@/types/booking";
 
 // ---------- Public ----------
@@ -62,6 +62,13 @@ export interface BlockedSlotRequest {
   reason?: string;
 }
 
+export interface BatchBlockedSlotRequest {
+  startDate: string;
+  endDate?: string;
+  slots: Slot[];
+  reason?: string;
+}
+
 export function getBlockedSlots(token: string, start?: string, end?: string): Promise<BlockedSlot[]> {
   const params = new URLSearchParams();
   if (start) params.set("start", start);
@@ -74,6 +81,63 @@ export function blockSlot(token: string, request: BlockedSlotRequest): Promise<B
   return apiFetch<BlockedSlot>("/api/admin/blocked-slots", { method: "POST", body: request, token });
 }
 
+export async function blockSlotsBatch(
+  token: string,
+  request: BatchBlockedSlotRequest,
+): Promise<BlockedSlot[]> {
+  try {
+    return await apiFetch<BlockedSlot[]>("/api/admin/blocked-slots/batch", {
+      method: "POST",
+      body: request,
+      token,
+    });
+  } catch (err) {
+    // Graceful fallback if deployed backend hasn't rolled out the batch endpoint yet.
+    if (err instanceof ApiError && err.status === 404) {
+      const targetDate = request.startDate;
+      const results: BlockedSlot[] = [];
+      for (const slot of request.slots) {
+        try {
+          results.push(
+            await blockSlot(token, {
+              blockedDate: targetDate,
+              slot,
+              reason: request.reason,
+            }),
+          );
+        } catch (innerErr) {
+          if (innerErr instanceof ApiError && innerErr.errorCode === "ALREADY_BLOCKED") {
+            const existing = await getBlockedSlots(token, targetDate, targetDate);
+            const match = existing.find((b) => b.blockedDate === targetDate && b.slot === slot);
+            if (match) results.push(match);
+            continue;
+          }
+          throw innerErr;
+        }
+      }
+      return results;
+    }
+    throw err;
+  }
+}
+
 export function unblockSlot(token: string, id: number): Promise<void> {
   return apiFetch<void>(`/api/admin/blocked-slots/${id}`, { method: "DELETE", token });
+}
+
+export async function unblockSlotsBatch(token: string, ids: number[]): Promise<void> {
+  if (ids.length === 0) return;
+  try {
+    await apiFetch<void>("/api/admin/blocked-slots/batch", {
+      method: "DELETE",
+      body: { ids },
+      token,
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      await Promise.all(ids.map((id) => unblockSlot(token, id)));
+      return;
+    }
+    throw err;
+  }
 }

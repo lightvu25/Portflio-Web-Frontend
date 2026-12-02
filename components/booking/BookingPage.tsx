@@ -3,6 +3,7 @@
 import Script from "next/script";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
+import { CinemaSchedulePicker } from "@/components/booking/CinemaSchedulePicker";
 import { Reveal } from "@/components/shared/Reveal";
 import {
   CopyIcon,
@@ -17,6 +18,16 @@ import {
   formatShootDateVi,
   SOCIAL_CONTACT_LINKS,
 } from "@/lib/booking-message";
+import {
+  formatYearMonthKey,
+  getMonthRange,
+  getTodayIsoVi,
+  getUserSeatState,
+  isSeatSelectable,
+  parseYearMonth,
+  resolveAutoSlot,
+  shiftMonth,
+} from "@/lib/calendar";
 import {
   bookingStatusLabel,
   formatVnd,
@@ -86,14 +97,26 @@ function BookingFormInner({
   const handleSelectPkg = (id: number) => {
     setInternalPkgId(id);
     onSelectPackageId?.(id);
+    setStaleDateNotice(null);
   };
 
+  const todayIso = getTodayIsoVi();
+  const todayYm = parseYearMonth(todayIso);
+  const [viewMonth, setViewMonth] = useState<{ year: number; month: number }>(() => todayYm);
   const [date, setDate] = useState("");
   const [slot, setSlot] = useState<Slot>("MORNING");
   const [availabilityMap, setAvailabilityMap] = useState<
     Record<string, AvailabilityResponse>
   >({});
-  const availability = date ? (availabilityMap[date] ?? null) : null;
+  const [loadedMonths, setLoadedMonths] = useState<Record<string, boolean>>({});
+  const [monthError, setMonthError] = useState<string | null>(null);
+  const [reloadSeq, setReloadSeq] = useState(0);
+  const [staleDateNotice, setStaleDateNotice] = useState<string | null>(null);
+  const [bookedSummary, setBookedSummary] = useState<{
+    date: string;
+    slot: Slot | null;
+  } | null>(null);
+
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [address, setAddress] = useState("");
@@ -139,49 +162,110 @@ function BookingFormInner({
   const selected = packages.find((p) => p.id === pkgId);
   const isFullDay = selected?.sessionType === "FULL_DAY";
 
-  // Live availability for the chosen date (cached per date).
+  const monthKey = formatYearMonthKey(viewMonth.year, viewMonth.month);
+  const loadingMonth = !loadedMonths[monthKey] && !monthError;
+
+  const minMonthIdx = todayYm.year * 12 + todayYm.month - 1;
+  const currentViewIdx = viewMonth.year * 12 + viewMonth.month - 1;
+  const maxMonthIdx = minMonthIdx + 12;
+  const canGoPrevMonth = currentViewIdx > minMonthIdx;
+  const canGoNextMonth = currentViewIdx < maxMonthIdx;
+
+  // Preload full-month availability for the active calendar month.
   useEffect(() => {
-    if (!date || availabilityMap[date]) return;
+    const { start, end } = getMonthRange(viewMonth.year, viewMonth.month);
     let cancelled = false;
-    getAvailability(date, date)
+    getAvailability(start, end)
       .then((list) => {
-        if (!cancelled && list[0]) {
-          const avail = list[0];
-          setAvailabilityMap((m) => ({ ...m, [date]: avail }));
-          // Auto-switch to open slot if one is taken
-          if (avail.morning !== "AVAILABLE" && avail.afternoon === "AVAILABLE") {
-            setSlot("AFTERNOON");
-          } else if (
-            avail.afternoon !== "AVAILABLE" &&
-            avail.morning === "AVAILABLE"
-          ) {
-            setSlot("MORNING");
+        if (cancelled) return;
+        setMonthError(null);
+        setAvailabilityMap((prev) => {
+          const next = { ...prev };
+          for (const item of list) {
+            next[item.date] = item;
           }
-        }
+          return next;
+        });
+        setLoadedMonths((prev) => ({ ...prev, [monthKey]: true }));
       })
-      .catch(() => {});
+      .catch(() => {
+        if (cancelled) return;
+        setMonthError("Không tải được lịch trống tháng này — bấm thử lại.");
+      });
     return () => {
       cancelled = true;
     };
-  }, [date, availabilityMap]);
+  }, [viewMonth.year, viewMonth.month, monthKey, reloadSeq]);
+
+  const rawAvail = date ? availabilityMap[date] : undefined;
+  const rawSeatState = date
+    ? getUserSeatState({
+        date,
+        today: todayIso,
+        availability: rawAvail,
+        isFullDay,
+      })
+    : null;
+  const isSelectedDateInvalid =
+    Boolean(date) &&
+    rawAvail !== undefined &&
+    rawSeatState !== null &&
+    !isSeatSelectable(rawSeatState);
+
+  const effectiveDate = date && !isSelectedDateInvalid ? date : "";
+  const effectiveAvail = effectiveDate ? availabilityMap[effectiveDate] : undefined;
+  const effectiveSlot = effectiveAvail ? resolveAutoSlot(effectiveAvail, slot) : slot;
+  const computedStaleNotice =
+    isSelectedDateInvalid && state !== "sent"
+      ? "Ngày bạn chọn không còn đủ buổi trống cho gói chụp này — vui lòng chọn lại ngày khác."
+      : staleDateNotice;
 
   const slotTaken = (s: Slot) =>
-    availability
-      ? (s === "MORNING" ? availability.morning : availability.afternoon) !==
+    effectiveAvail
+      ? (s === "MORNING" ? effectiveAvail.morning : effectiveAvail.afternoon) !==
         "AVAILABLE"
       : false;
-  const fullDayTaken = availability ? !availability.fullDayAvailable : false;
+  const fullDayTaken = effectiveAvail ? !effectiveAvail.fullDayAvailable : false;
+
+  const handleSelectDate = (nextDate: string) => {
+    setDate(nextDate);
+    setStaleDateNotice(null);
+    if (availabilityMap[nextDate]) {
+      setSlot(resolveAutoSlot(availabilityMap[nextDate], slot));
+    }
+    if (state === "error") {
+      setState("idle");
+      setErrorMsg("");
+    }
+  };
+
+  const handlePrevMonth = () => {
+    if (!canGoPrevMonth) return;
+    setMonthError(null);
+    setViewMonth((m) => shiftMonth(m.year, m.month, -1));
+  };
+
+  const handleNextMonth = () => {
+    if (!canGoNextMonth) return;
+    setMonthError(null);
+    setViewMonth((m) => shiftMonth(m.year, m.month, 1));
+  };
+
+  const handleRetryMonth = () => {
+    setMonthError(null);
+    setLoadedMonths((prev) => ({ ...prev, [monthKey]: false }));
+    setReloadSeq((s) => s + 1);
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     const normalizedPhone = phone.trim().replace(/\s+/g, "");
-    if (
-      !selected ||
-      !date ||
-      !name.trim() ||
-      !normalizedPhone ||
-      !address.trim()
-    ) {
+    if (!selected || !effectiveDate) {
+      setErrorMsg("Vui lòng chọn ngày và suất chụp còn trống trên sơ đồ lịch.");
+      setState("error");
+      return;
+    }
+    if (!name.trim() || !normalizedPhone || !address.trim()) {
       setErrorMsg("Vui lòng điền đầy đủ thông tin bắt buộc.");
       setState("error");
       return;
@@ -196,7 +280,7 @@ function BookingFormInner({
       setState("error");
       return;
     }
-    if (!isFullDay && slotTaken(slot)) {
+    if (!isFullDay && slotTaken(effectiveSlot)) {
       setErrorMsg("Buổi này đã có lịch — vui lòng chọn buổi khác.");
       setState("error");
       return;
@@ -223,24 +307,25 @@ function BookingFormInner({
         customerName: name.trim(),
         phone: normalizedPhone,
         instagram: instagram.trim() || undefined,
-        bookingDate: date,
-        slot: isFullDay ? undefined : slot,
+        bookingDate: effectiveDate,
+        slot: isFullDay ? undefined : effectiveSlot,
         address: address.trim(),
         note: note.trim() || undefined,
         turnstileToken: captcha.token,
+      });
+      setBookedSummary({
+        date: effectiveDate,
+        slot: isFullDay ? null : effectiveSlot,
       });
       setCreatedBooking(booking);
       setCopyState("idle");
       setErrorMsg("");
       setState("sent");
-      // Invalidate and reload live availability for this date
-      getAvailability(date, date)
-        .then((list) => {
-          if (list[0]) {
-            setAvailabilityMap((m) => ({ ...m, [date]: list[0] }));
-          }
-        })
-        .catch(() => {});
+      // Refresh active month availability to reflect newly booked slot(s)
+      const { year, month } = parseYearMonth(effectiveDate);
+      const bookedMonthKey = formatYearMonthKey(year, month);
+      setLoadedMonths((prev) => ({ ...prev, [bookedMonthKey]: false }));
+      setReloadSeq((s) => s + 1);
     } catch (err) {
       setErrorMsg(
         err instanceof Error
@@ -249,18 +334,18 @@ function BookingFormInner({
       );
       setState("error");
       resetTurnstile();
-      // Invalidate and reload availability to sync latest slot status
-      if (date) {
-        getAvailability(date, date)
-          .then((list) => {
-            if (list[0]) {
-              setAvailabilityMap((m) => ({ ...m, [date]: list[0] }));
-            }
-          })
-          .catch(() => {});
-      }
+      // Reload active month availability to sync latest slot status
+      setLoadedMonths((prev) => ({ ...prev, [monthKey]: false }));
+      setReloadSeq((s) => s + 1);
     }
   };
+
+  const summaryDate = bookedSummary?.date ?? effectiveDate;
+  const summarySlot = bookedSummary
+    ? bookedSummary.slot
+    : isFullDay
+      ? null
+      : effectiveSlot;
 
   const copyMessage =
     createdBooking && selected
@@ -270,8 +355,8 @@ function BookingFormInner({
           sessionType: selected.sessionType,
           groupSize: selected.groupSize,
           packagePrice: selected.price,
-          shootDate: date,
-          slot: isFullDay ? null : slot,
+          shootDate: summaryDate,
+          slot: summarySlot,
           customerName: createdBooking.customerName || name.trim(),
           phone: createdBooking.phone || phone.trim(),
           instagram: createdBooking.instagram ?? (instagram.trim() || null),
@@ -360,8 +445,8 @@ function BookingFormInner({
                 Ngày dự kiến chụp &amp; Buổi
               </dt>
               <dd className="mt-1 font-medium text-absolutewhite">
-                {formatShootDateVi(date)} ·{" "}
-                {isFullDay ? "Cả ngày (Sáng + Chiều)" : slotLabel[slot]}
+                {formatShootDateVi(summaryDate)} ·{" "}
+                {summarySlot === null ? "Cả ngày (Sáng + Chiều)" : slotLabel[summarySlot]}
               </dd>
             </div>
             <div>
@@ -499,62 +584,28 @@ function BookingFormInner({
             </fieldset>
           )}
 
-          {/* Date + slot */}
-          <div className="grid gap-5 sm:grid-cols-2">
-            <div>
-              <label htmlFor="booking-date" className={label}>
-                Ngày dự kiến chụp
-              </label>
-              <input
-                id="booking-date"
-                type="date"
-                min={new Date().toISOString().slice(0, 10)}
-                value={date}
-                onChange={(e) => setDate(e.target.value)}
-                className={input}
-              />
-            </div>
-            <div>
-              <span className={label}>Buổi chụp</span>
-              {isFullDay ? (
-                <p
-                  className={`rounded-[10px] px-4 py-3 text-sm ${
-                    fullDayTaken
-                      ? "bg-red-500/10 text-red-700"
-                      : "bg-dark-08 text-grey-50"
-                  }`}
-                >
-                  {fullDayTaken
-                    ? "Ngày này đã kín lịch cả ngày."
-                    : "Gói cả ngày — bao gồm sáng và chiều."}
-                </p>
-              ) : (
-                <div className="flex gap-3">
-                  {(["MORNING", "AFTERNOON"] as Slot[]).map((s) => {
-                    const taken = date ? slotTaken(s) : false;
-                    return (
-                      <button
-                        key={s}
-                        type="button"
-                        disabled={taken}
-                        onClick={() => setSlot(s)}
-                        aria-pressed={slot === s}
-                        className={`flex-1 rounded-[10px] py-3 font-medium text-sm transition-colors ${
-                          taken
-                            ? "cursor-not-allowed bg-dark-08 text-grey-40 line-through"
-                            : slot === s
-                              ? "bg-brand-55/20 font-semibold text-absolutewhite"
-                              : "bg-dark-08 text-grey-70 hover:bg-dark-15 hover:text-absolutewhite"
-                        }`}
-                      >
-                        {slotLabel[s]}
-                        {taken ? " (kín)" : ""}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+          {/* Date + slot (Cinema seat-map picker) */}
+          <div>
+            <span className={label}>Ngày dự kiến chụp &amp; Suất chụp</span>
+            <CinemaSchedulePicker
+              todayIso={todayIso}
+              viewYear={viewMonth.year}
+              viewMonth={viewMonth.month}
+              canGoPrevMonth={canGoPrevMonth}
+              canGoNextMonth={canGoNextMonth}
+              onPrevMonth={handlePrevMonth}
+              onNextMonth={handleNextMonth}
+              availabilityMap={availabilityMap}
+              loadingMonth={loadingMonth}
+              monthError={monthError}
+              onRetryMonth={handleRetryMonth}
+              selectedDate={effectiveDate}
+              onSelectDate={handleSelectDate}
+              selectedSlot={effectiveSlot}
+              onSelectSlot={setSlot}
+              isFullDay={isFullDay}
+              staleDateNotice={computedStaleNotice}
+            />
           </div>
 
           {/* Customer info */}
@@ -674,7 +725,12 @@ function BookingFormInner({
 
           <button
             type="submit"
-            disabled={state === "sending" || packages.length === 0}
+            disabled={
+              state === "sending" ||
+              packages.length === 0 ||
+              loadingMonth ||
+              (Boolean(effectiveDate) && !effectiveAvail)
+            }
             className="w-full rounded-[10px] bg-brand-55 py-3.5 font-medium text-sm font-medium text-white shadow-[inset_4px_4px_17.4px_#ffffff47] transition-[transform,background-color] duration-200 hover:scale-[1.01] hover:bg-brand-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-55 disabled:opacity-50"
           >
             {state === "sending" ? "Đang gửi…" : "Gửi yêu cầu đặt lịch"}

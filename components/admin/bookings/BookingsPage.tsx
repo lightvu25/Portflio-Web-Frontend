@@ -19,6 +19,7 @@ import {
   slotLabel,
 } from "@/lib/labels";
 import type { Booking, BookingStatus } from "@/types/booking";
+import { AdminScheduleSection } from "@/components/admin/bookings/AdminScheduleSection";
 import { AdminCheckbox, Badge, Btn, Card, EmptyState, Spinner } from "@/components/admin/ui";
 
 /** Slots joined from the public booking-status endpoint (Booking JSON omits slots). */
@@ -63,6 +64,7 @@ export function AdminBookingsPage() {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkStatusText, setBulkStatusText] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [scheduleRefreshKey, setScheduleRefreshKey] = useState(0);
   const lastClickedIdRef = useRef<number | null>(null);
 
   const load = async (t: string) => {
@@ -71,6 +73,7 @@ export function AdminBookingsPage() {
       const list = await getAdminBookings(t);
       setBookings(list);
       setError(null);
+      setScheduleRefreshKey((k) => k + 1);
       const entries = await Promise.all(
         list.map(async (b) => {
           try {
@@ -249,7 +252,9 @@ export function AdminBookingsPage() {
   }, [bookings]);
 
   return (
-    <Card>
+    <div className="space-y-6">
+      <AdminScheduleSection refreshKey={scheduleRefreshKey} />
+      <Card>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-bold text-gray-900">Lịch đặt ({bookings.length})</h2>
@@ -554,5 +559,6 @@ export function AdminBookingsPage() {
         </div>
       )}
     </Card>
+    </div>
   );
 }
